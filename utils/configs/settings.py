@@ -124,7 +124,11 @@ class CustomCommands:
     def approximate_minimum_cooldown(self):
         # There seems to be some logical issues here
         # may need to double check.
-        cooldowns_list = [item.cooldown for item in self.commands if item.enabled]
+        has_range = any(isinstance(item.cooldown, list) for item in self.commands if item.enabled)
+        cooldowns_list = [
+            item.cooldown[0] if isinstance(item.cooldown, list) else item.cooldown
+            for item in self.commands if item.enabled
+        ]
 
         if not cooldowns_list:
             # just in case
@@ -135,9 +139,13 @@ class CustomCommands:
         result = find_least_gap(cooldowns_list)
 
         if result:
-            return min(result["diff"], cooldowns_list[0])
+            base = min(result["diff"], cooldowns_list[0])
         else:
-            return cooldowns_list[0]
+            base = cooldowns_list[0]
+
+        # Poll more frequently when ranges are used so the loop catches the right window.
+        # Without this, polling every min_cd seconds causes gaps of up to 2×min_cd.
+        return max(base / 4, 5) if has_range else base
 
 
 class CustomCommand:
@@ -150,8 +158,16 @@ class CustomCommand:
         self.command = d.get("command", "")
         self.cooldown = d.get("cooldown", 0)
 
-        if self.cooldown <= 0:
+        if isinstance(self.cooldown, list):
+            if len(self.cooldown) != 2 or min(self.cooldown) <= 0:
+                raise ValueError("Cooldown range must be [min, max] with both values > 0.")
+        elif self.cooldown <= 0:
             raise ValueError("Don't use 0 as cooldown.")
+
+    def get_cd(self):
+        if isinstance(self.cooldown, list):
+            return random.uniform(self.cooldown[0], self.cooldown[1])
+        return self.cooldown
 
 
 class AutoUse:

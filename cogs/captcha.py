@@ -102,6 +102,7 @@ class Captcha(BaseCog):
         self.manually_solved = False
         self.captcha_count = 0
         self.solver_task = None
+        self.captcha_channel = None
 
     def fetch_settings(self, cmd):
         return getattr(self.bot.settings_dict.commands, cmd)
@@ -141,6 +142,9 @@ class Captcha(BaseCog):
         await asyncio.sleep(590)
         if self.bot.command_handler_status["captcha"]:
             print("captcha not solved within time...")
+            console_handler(self.bot.global_settings_dict.console)
+            if self.captcha_channel:
+                self.captcha_handler(self.captcha_channel, "Link")
             os._exit(0)
 
     @tasks.loop()
@@ -376,7 +380,13 @@ class Captcha(BaseCog):
                     ):
                         return
                 self.bot.command_handler_status["captcha"] = True
-                self.captcha_count += 1
+                # Only increment while solver is running if the user already manually solved
+                # (meaning a genuinely new captcha appeared after their solve).
+                # Reminders OwO sends when commands fire during an active captcha also have
+                # a verify button, so button/attachment presence alone can't distinguish them.
+                if not self.yescaptcha_in_progress or self.manually_solved:
+                    self.captcha_count += 1
+                self.captcha_channel = message.channel
                 await self.bot.log("Captcha detected!", "#d70000")
                 image_captcha = False
                 if message.attachments:
