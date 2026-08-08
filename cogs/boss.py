@@ -43,6 +43,15 @@ class Boss(BaseCog):
             self.sleeping = False
             return
         time_to_sleep = self.bot.calc_time()
+        # Edge case: tickets ran out right at midnight PDT (within ~60s of reset).
+        # time_check() misses this because last_reset_ts == today_midnight_ts (equal, not less than).
+        # If calc_time() is near 86400 we're seconds into the new day — reset now instead of sleeping 24h.
+        if time_to_sleep >= 86340:
+            self.bot.db.reset_boss_ticket()
+            self.boss_tickets = 3
+            self.bot.db.update_stats_db("boss", self.bot.pst_midnight_timestamp())
+            self.sleeping = False
+            return
         await self.bot.log(f"Sleeping boss battle till {time_to_sleep}", "#143B02")
         await asyncio.sleep(time_to_sleep)
         await self.time_check()

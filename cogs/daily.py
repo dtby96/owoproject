@@ -127,7 +127,14 @@ class Daily(BaseCog):
             ):
                 await self.bot.remove_queue(cmd)
                 await self.bot.set_stat(True)
-                await asyncio.sleep(self.bot.calc_time())
+                time_to_sleep = self.bot.calc_time()
+                # Edge case: "Nu!" fired right at midnight PDT because OwO's reset
+                # is a few seconds late. calc_time() would return ~86400s causing a
+                # 24h wait. Retry after 30s instead so the bot catches the reset.
+                if time_to_sleep >= 86340:
+                    await asyncio.sleep(30)
+                else:
+                    await asyncio.sleep(time_to_sleep)
                 await self.bot.sleep_till(self.cooldowns.moderateCooldown)
                 await self.bot.put_queue(cmd, priority=True)
                 await self.bot.set_stat(False)
