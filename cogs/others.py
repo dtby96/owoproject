@@ -249,11 +249,20 @@ class Others(BaseCog):
         if not message.author.id == self.bot.owo_bot_id:
             return
 
+        # The "how long is the event?" heading and the duration line can be
+        # separate text_display components, so search them as one block.
+        all_text = "\n".join(
+            component.content.lower()
+            for component in message.components
+            if component.component_name == "text_display"
+        )
+
         for component in message.components:
             if component.component_name == "text_display":
                 content = component.content.lower()
                 if not valid_event_checker(content):
                     return
+                content = all_text
                 # First Update status
                 if not self.bot.ongoing_owobot_event:
                     await self.bot.log("OwO Event Detected!", "#aeb596")
@@ -271,19 +280,29 @@ class Others(BaseCog):
                     start_idx = content.index(magic_word)
                     after_magic_word = start_idx + magic_word_length
 
-                    next_45_chars = content[after_magic_word : after_magic_word + 45]
+                    # The duration line is usually "<t:start:D> to <t:end:f>",
+                    # so the end stamp can sit well past the first 45 chars -
+                    # look further and take the latest timestamp as the end.
+                    duration_text = content[after_magic_word : after_magic_word + 200]
 
                     # 1. Discord Time stamp
                     # This would be the most accurate approach!
-                    timestamp_matches = re.search(r"<t:(\d+):f>", next_45_chars)
-                    timestamp = None
+                    timestamp_matches = re.findall(
+                        # Any style letter - OwO uses the newer ":s" short
+                        # date/time style ("10/15/2026 2:45 PM") for the end.
+                        r"<t:(\d+)(?::[a-zA-Z])?>", duration_text
+                    )
                     time_till_event_ends = None
                     if timestamp_matches:
-                        timestamp = int(timestamp_matches.group(1))
+                        timestamp = max(int(ts) for ts in timestamp_matches)
 
                         time_till_event_ends = discord_timestamp_to_datetime(timestamp)
 
                     if not time_till_event_ends:
+                        await self.bot.log(
+                            f"Couldn't find event end timestamp, guessing 7 days from announcement. Text after 'how long is the event?': {duration_text!r}",
+                            "#924444",
+                        )
                         # 2. Day based approach
                         initiated_timestamp = None
                         # Note: we use 1 as index because divider component is ignored
@@ -321,7 +340,7 @@ class Others(BaseCog):
                             int(time_till_event_ends.timestamp())
                         )
                         await self.bot.log(
-                            f"OwO Event should last till {time_till_event_ends.strftime('%d-%b-%Y %I:%M %p')}",
+                            f"OwO Event should last till {time_till_event_ends.astimezone().strftime('%d-%b-%Y %I:%M %p')} (local time)",
                             "#aeb596",
                         )
                         # Toggle off
@@ -334,6 +353,10 @@ class Others(BaseCog):
                         )
                         self.bot.ongoing_owobot_event = False
                         self.event_date_detected = False
+
+                # all_text already covered every component - don't re-run
+                # the same parse for the remaining ones.
+                return
 
 
 async def setup(bot):
