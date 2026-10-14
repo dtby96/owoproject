@@ -12,6 +12,7 @@
 
 import asyncio
 import re
+from collections import deque
 
 from discord.ext import commands
 from discord.ext.commands import ExtensionNotLoaded
@@ -53,10 +54,87 @@ def fetch_bj_hands(embed):
         return None
 
 
+def find_neon_optimal_move(embed):
+    """Look through a NeonUtil advice embed for whatever is marked '(optimal)'
+    (title, description, or a field name) and return "hit" or "stand",
+    or None if not found."""
+    texts = []
+    if embed.title:
+        texts.append(embed.title)
+    if embed.description:
+        texts.append(embed.description)
+    for field in embed.fields:
+        texts.append(field.name)
+
+    for text in texts:
+        lower = text.lower()
+        if "optimal" not in lower:
+            continue
+        if "hit" in lower:
+            return "hit"
+        if "stand" in lower:
+            return "stand"
+    return None
+
+
+NEON_BJ_KEYWORDS = re.compile(r"\b(optimal|hit|stand|dealer|blackjack)\b", re.IGNORECASE)
+
+
+def is_neon_bj_embed(embed):
+    """True if a NeonUtil embed looks blackjack-related (as opposed to e.g.
+    its pet-feed "Snack Time" replies), so unparseable ones are worth logging."""
+    texts = [embed.title or "", embed.description or ""]
+    for field in embed.fields:
+        texts.append(field.name or "")
+        texts.append(field.value or "")
+    if embed.footer and embed.footer.text:
+        texts.append(embed.footer.text)
+    return any(NEON_BJ_KEYWORDS.search(text) for text in texts)
+
+
+def find_neon_profit(embed):
+    """Look through a NeonUtil `bj stat` embed for a "Profit: <amount>" line
+    and return the signed integer, or None if not found."""
+    texts = []
+    if embed.title:
+        texts.append(embed.title)
+    if embed.description:
+        texts.append(embed.description)
+    for field in embed.fields:
+        texts.append(field.name)
+        texts.append(field.value)
+
+    for text in texts:
+        # Strip custom Discord emoji (e.g. <:owo_gem:1132384733611950160>) first -
+        # their numeric IDs would otherwise get matched instead of the actual amount.
+        cleaned = re.sub(r"<a?:\w+:\d+>", "", text)
+        match = re.search(r"profit\b[^0-9-]*(-?[\d,]+)", cleaned, re.IGNORECASE)
+        if match:
+            return int(match.group(1).replace(",", ""))
+    return None
+
+
+MAX_BET = 250000  # OwO's hard blackjack bet cap - used to clamp betAmount
+NEON_WAIT_TIMEOUT = 6  # seconds to wait per retry cycle for NeonUtil's advice
+NEON_BOT_NAME = "neonutil"  # matched against message.author.name, case-insensitive
+CLICK_TIMEOUT = 10  # seconds to wait for the reaction click HTTP call before giving up
+
+
 class Blackjack(BaseCog):
     def __init__(self, bot):
         super().__init__(bot)
         self.game_event = asyncio.Event()
+        self.neon_event = asyncio.Event()
+        self.neon_move = None
+        self.awaiting_neon = False
+        self.stats_event = asyncio.Event()
+        self.stats_profit = None
+        self.awaiting_stats = False
+        self.turn_lock = asyncio.Lock()
+        # Discord can deliver the same OwO edit more than once - remember
+        # which game states were already handled so a duplicate doesn't
+        # double-count a result or start a second turn that waits on NeonUtil.
+        self.seen_states = deque(maxlen=50)
 
         self.cmd = {
             "cmd_name": "bj",  # TASK: Shortform handle via config
@@ -66,9 +144,6 @@ class Blackjack(BaseCog):
             "id": "blackjack",
             "removed": False,
         }
-
-        self.turns_lost = 0
-        self.exceeded_max_amount = False
 
         self.gamble_flags = {
             "goal_reached": False,
@@ -96,8 +171,15 @@ class Blackjack(BaseCog):
         else:
             await self.bot.sleep(self.settings.get_cd())
 
-        amount_to_gamble = int(
-            self.settings.startValue * (self.settings.multiplier**self.turns_lost)
+        bet_setting = self.settings.betAmount
+        bet_all = isinstance(bet_setting, str) and bet_setting.strip().lower() == "all"
+
+        # "all" bets the full balance, but OwO caps blackjack at MAX_BET anyway,
+        # so use that as the effective amount for goal/balance/allotted checks below.
+        amount_to_gamble = (
+            min(self.bot.user_status["balance"], MAX_BET)
+            if bet_all
+            else min(bet_setting, MAX_BET)
         )
 
         if goal_system.enabled and self.bot.gain_or_lose > goal_system.amount:
@@ -160,19 +242,61 @@ class Blackjack(BaseCog):
         elif self.gamble_flags["amount_exceeded"]:
             self.gamble_flags["amount_exceeded"] = False
 
-        if amount_to_gamble > 250000:
+        self.cmd["cmd_arguments"] = "all" if bet_all else str(amount_to_gamble)
+        await self.bot.put_queue(self.cmd)
+
+    async def resolve_move(self, res):
+        """Wait for NeonUtil's optimal call. If it doesn't show up in time,
+        don't fall back to the internal strategy table - resend the bj
+        command instead. OwO reposts the same game as "resuming previous
+        game" on a new message, which gives NeonUtil a fresh embed to reply
+        to. Checks neon_event.is_set() first instead of clearing blindly,
+        since NeonUtil can reply before this coroutine gets scheduled."""
+        self.awaiting_neon = True
+        try:
+            if not self.neon_event.is_set():
+                try:
+                    await asyncio.wait_for(self.neon_event.wait(), timeout=NEON_WAIT_TIMEOUT)
+                except asyncio.TimeoutError:
+                    await self.bot.log(
+                        "NeonUtil didn't respond in time, resending bj to resume the game and get a fresh reply",
+                        "#4a270c",
+                    )
+                    await self.bot.put_queue(self.cmd)
+                    return None
+        finally:
+            self.awaiting_neon = False
+
+        move = self.neon_move
+        self.neon_event.clear()
+        self.neon_move = None
+
+        await self.bot.log(
+            f"Following NeonUtil's optimal move: {move}",
+            "#536448",
+        )
+        return move
+
+    async def handle_bj_turn(self, msg, res):
+        """Resolve and click a move. Serialized via turn_lock so overlapping
+        message edits (e.g. NeonUtil's edit racing OwO's) can't run this
+        concurrently and corrupt the shared neon-wait state. Also never lets
+        an unexpected error (e.g. a stale-message HTTP error while clicking)
+        kill the game loop permanently - falls back to restarting blackjack.
+        A None move means resolve_move already resent bj to resume the game
+        instead of picking a move, so there's nothing to click here."""
+        try:
+            async with self.turn_lock:
+                move = await self.resolve_move(res)
+                if move is None:
+                    return
+                await self.click_reaction(msg, move)
+        except Exception as e:
             await self.bot.log(
-                f"Value to gamble ({amount_to_gamble}) exceeded 250k threshold, stopping blackjack!",
+                f"Unexpected error handling blackjack turn ({e}), restarting blackjack!",
                 "#4a270c",
             )
-            notify(
-                f"Value to gamble ({amount_to_gamble}) exceeded 250k threshold, stopping blackjack!",
-                "blackjack - Exceeded 250k limit",
-            )
-            self.exceeded_max_amount = True
-        else:
-            self.cmd["cmd_arguments"] = str(amount_to_gamble)
-            await self.bot.put_queue(self.cmd)
+            await self.send_blackjack()
 
     async def wait_for_bj_edit(self):
         while not self.click_registered:
@@ -189,9 +313,14 @@ class Blackjack(BaseCog):
                 for item in msg.reactions:
                     if item.emoji == cur_emoji:
                         if item.me:
-                            await msg.remove_reaction(cur_emoji, self.bot.user)
+                            await asyncio.wait_for(
+                                msg.remove_reaction(cur_emoji, self.bot.user),
+                                timeout=CLICK_TIMEOUT,
+                            )
                         else:
-                            await msg.add_reaction(cur_emoji)
+                            await asyncio.wait_for(
+                                msg.add_reaction(cur_emoji), timeout=CLICK_TIMEOUT
+                            )
                         not_clicked = False
                         break
             tries += 1
@@ -214,14 +343,96 @@ class Blackjack(BaseCog):
             except Exception as e:
                 print(e)
         else:
-            asyncio.create_task(self.send_blackjack(startup=True))
+            asyncio.create_task(self.start_blackjack())
+
+    async def start_blackjack(self):
+        await self.fetch_starting_profit()
+        await self.send_blackjack(startup=True)
+
+    async def fetch_starting_profit(self):
+        """Ask NeonUtil for lifetime blackjack profit/loss so gain_or_lose
+        (used by the goal/allotted-amount checks) starts from real history
+        instead of resetting to 0 on every restart."""
+        await self.bot.sleep_till(self.cooldowns.briefCooldown)
+
+        self.awaiting_stats = True
+        try:
+            await self.bot.send("neonlb bj stat", "#536448")
+            try:
+                await asyncio.wait_for(self.stats_event.wait(), timeout=NEON_WAIT_TIMEOUT)
+            except asyncio.TimeoutError:
+                await self.bot.log(
+                    "NeonUtil didn't respond with blackjack stats in time, starting profit tracking at 0",
+                    "#4a270c",
+                )
+                return
+        finally:
+            self.awaiting_stats = False
+
+        profit = self.stats_profit
+        self.stats_event.clear()
+        self.stats_profit = None
+
+        if profit is None:
+            await self.bot.log(
+                "NeonUtil's blackjack stats message didn't match the expected format, starting profit tracking at 0",
+                "#4a270c",
+            )
+            return
+
+        self.bot.gain_or_lose = profit
+        await self.bot.log(
+            f"Loaded starting blackjack profit from NeonUtil: {profit}",
+            "#536448",
+        )
+
+    async def process_neon_message(self, message):
+        """Check a non-OwO message in the command channel for NeonUtil's
+        optimal call or blackjack stats. Ignored unless we're actively
+        waiting on one, since NeonUtil also posts unrelated things
+        (reminders, etc.) in that channel."""
+        if not (
+            (self.awaiting_neon or self.awaiting_stats)
+            and message.author.bot
+            and message.embeds
+            and NEON_BOT_NAME in message.author.name.lower()
+        ):
+            return
+
+        if self.awaiting_stats:
+            for embed in message.embeds:
+                profit = find_neon_profit(embed)
+                if profit is not None:
+                    self.stats_profit = profit
+                    self.stats_event.set()
+                    return
+            return
+
+        for embed in message.embeds:
+            move = find_neon_optimal_move(embed)
+            if move:
+                self.neon_move = move
+                self.neon_event.set()
+                return
+
+        # NeonUtil also posts unrelated embeds (pet feeds, reminders, other
+        # users' commands) while we're waiting - only warn when the message
+        # actually looks like blackjack advice we failed to parse.
+        if not any(is_neon_bj_embed(embed) for embed in message.embeds):
+            return
+
+        raw = [embed.to_dict() for embed in message.embeds]
+        await self.bot.log(
+            f"NeonUtil message didn't match the expected format, raw embeds: {raw}",
+            "#4a270c",
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        if (
-            message.channel.id == self.bot.cm.id
-            and message.author.id == self.bot.owo_bot_id
-        ):
+        if message.channel.id != self.bot.cm.id:
+            return
+
+        if message.author.id == self.bot.owo_bot_id:
             if message.embeds:
                 if (
                     message.embeds[0].author.name is None
@@ -242,17 +453,37 @@ class Blackjack(BaseCog):
                         if not res:
                             return
 
-                        optimal_move = find_optimal_move(
-                            res["dealer"], res["our"], res["soft"]
-                        )
-                        await self.click_reaction(message, optimal_move)
+                        await self.handle_bj_turn(message, res)
+
+        else:
+            await self.process_neon_message(message)
+
+    def is_duplicate_state(self, message, embed):
+        """True if this game state was already processed. In-progress turns
+        are keyed on the exact hands, so each real hit still gets handled.
+        A finished game is keyed on the message alone - a game can only end
+        once, and OwO's follow-up edit of the result isn't always identical.
+        The check-and-add has no await in between, so two concurrently
+        dispatched duplicate edits can't both get through."""
+        if "🎲 ~ game in progress" in embed.footer.text:
+            state = (
+                message.id,
+                embed.footer.text,
+                tuple((field.name, field.value) for field in embed.fields),
+            )
+        else:
+            state = (message.id, "finished")
+        if state in self.seen_states:
+            return True
+        self.seen_states.append(state)
+        return False
 
     @commands.Cog.listener()
     async def on_message_edit(self, before, after):
-        if (
-            before.channel.id == self.bot.cm.id
-            and before.author.id == self.bot.owo_bot_id
-        ):
+        if before.channel.id != self.bot.cm.id:
+            return
+
+        if before.author.id == self.bot.owo_bot_id:
             if after.embeds:
                 if (
                     after.embeds[0].author.name is None
@@ -261,6 +492,9 @@ class Blackjack(BaseCog):
                     return
                 for embed in after.embeds:
                     if embed.footer:
+                        if self.is_duplicate_state(after, embed):
+                            return
+
                         if "🎲 ~ game in progress" in embed.footer.text:
                             self.game_event.set()
                             await self.bot.remove_queue(id="blackjack")
@@ -268,11 +502,7 @@ class Blackjack(BaseCog):
                             if not res:
                                 return
 
-                            optimal_move = find_optimal_move(
-                                res["dealer"], res["our"], res["soft"]
-                            )
-
-                            await self.click_reaction(before, optimal_move)
+                            await self.handle_bj_turn(before, res)
 
                         elif "🎲 ~ You lost" in embed.footer.text:
                             self.game_event.set()
@@ -284,7 +514,6 @@ class Blackjack(BaseCog):
 
                             self.bot.update_cash(lost_amt, reduce=True)
                             self.bot.gain_or_lose -= lost_amt
-                            self.turns_lost += 1
 
                             await self.bot.log(
                                 f"lost {lost_amt} in bj, net profit - {self.bot.gain_or_lose}",
@@ -295,7 +524,6 @@ class Blackjack(BaseCog):
 
                         elif "🎲 ~ You won" in embed.footer.text:
                             self.game_event.set()
-                            self.turns_lost = 0
                             win_amt = int(
                                 re.search(r"([\d,]+)", embed.footer.text)
                                 .group(0)
@@ -320,6 +548,9 @@ class Blackjack(BaseCog):
                                 "didn't win or lose blackjack..", "#ffafaf"
                             )
                             await self.send_blackjack()
+
+        else:
+            await self.process_neon_message(after)
 
 
 async def setup(bot):

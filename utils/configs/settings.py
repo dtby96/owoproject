@@ -307,6 +307,9 @@ class GambleItem:
         self.startValue = d.get("startValue", 0)
         self.multiplier = d.get("multiplierOnLose", 1)
         self.cooldown = d.get("cooldown", None)
+        # Blackjack only: fixed bet amount used every round (no escalation).
+        # Can also be the string "all" to bet the full balance each round.
+        self.betAmount = d.get("betAmount", 250000)
 
         cf_options = d.get("options")
         if cf_options:
