@@ -1376,10 +1376,12 @@ def run_bot(token, channel_id, global_settings_dict, token_len):
     try:
         logging.getLogger("discord.client").setLevel(logging.ERROR)
 
+        backoff = 5  # seconds - grows on rapid repeated failures, resets after a stable run
         while True:
             client = MyClient(token, channel_id, global_settings_dict, token_len)
 
             if not on_mobile:
+                run_started = time.monotonic()
                 try:
                     client.run(token, log_level=logging.ERROR)
 
@@ -1387,13 +1389,23 @@ def run_bot(token, channel_id, global_settings_dict, token_len):
                     if "WS_SEND" in str(e) and "55" in str(e):
                         printBox("Broken pipe error detected. Restarting bot...", "bold red")
                         # Restart the loop with a new client instance.
-                        continue 
+                        continue
                     else:
                         printBox(f"Curl error: {e}", "bold red")
                         # Don't retry unknown curl errors.
                         break """
                 except Exception as e:
                     printBox(f"Unknown error when running bot: {e}", "bold red")
+
+                if time.monotonic() - run_started > 60:
+                    backoff = 5
+                else:
+                    printBox(
+                        f"Reconnecting in {backoff}s to avoid hammering Discord's gateway...",
+                        "bold red",
+                    )
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 60)
 
             else:
                 # Mobile (Termux) uses an older version without curl_cffi.
