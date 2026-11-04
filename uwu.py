@@ -945,19 +945,13 @@ class MyClient(commands.Bot):
         current_time_pst = datetime.now(timezone.utc).astimezone(
             pst_timezone
         )  # current pst time
-        midnight_pst = pst_timezone.localize(
-            datetime(
-                current_time_pst.year,
-                current_time_pst.month,
-                current_time_pst.day,
-                0,
-                0,
-                0,
-            )
-        )  # gets 00:00 of the day
-        time_until_12am_pst = (
-            midnight_pst + timedelta(days=1) - current_time_pst
-        )  # adds a day to the midnight to get time till next midnight, then subtract it with current time
+        next_day = current_time_pst.date() + timedelta(days=1)
+        # Localize the next day's midnight directly. Adding a day to today's localized
+        # midnight keeps today's UTC offset, which is an hour off on DST change days.
+        next_midnight_pst = pst_timezone.localize(
+            datetime(next_day.year, next_day.month, next_day.day)
+        )
+        time_until_12am_pst = next_midnight_pst - current_time_pst
         total_seconds = time_until_12am_pst.total_seconds()  # turn that time to seconds
         # 12am = 00:00, I might need this the next time I take a look here.
         return total_seconds
@@ -979,8 +973,11 @@ class MyClient(commands.Bot):
         return time_now.timestamp()
 
     def pst_midnight_timestamp(self):
-        now = datetime.now(timezone.utc).astimezone(pytz.timezone("US/Pacific"))
-        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        pst = pytz.timezone("US/Pacific")
+        now = datetime.now(timezone.utc).astimezone(pst)
+        # localize() rather than now.replace(), which would keep the current UTC
+        # offset and be an hour off for the rest of a DST change day.
+        midnight = pst.localize(datetime(now.year, now.month, now.day))
         return midnight.timestamp()
 
     async def check_for_cash(self):
