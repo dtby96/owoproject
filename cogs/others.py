@@ -348,11 +348,18 @@ class Others(BaseCog):
                             time_till_event_ends
                         )
                         await asyncio.sleep(max(0, seconds_remaining))
-                        await self.bot.log(
-                            "Stopping special gem usage, event end time.", "#924444"
-                        )
                         self.bot.ongoing_owobot_event = False
                         self.event_date_detected = False
+
+                        # Gems cog is only loaded when autoUse.gems.enabled is true.
+                        gems_cog = self.bot.get_cog("Gems")
+                        if gems_cog:
+                            await gems_cog.stop_all_gems("Event end time reached")
+                        else:
+                            await self.bot.log(
+                                "Event end time reached (gem auto-use is off).",
+                                "#924444",
+                            )
 
                 # all_text already covered every component - don't re-run
                 # the same parse for the remaining ones.

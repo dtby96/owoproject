@@ -299,6 +299,18 @@ class Gems(BaseCog):
     async def cog_unload(self):
         await self.bot.remove_queue(id="gems")
 
+    async def stop_all_gems(self, reason):
+        """Event over - stop using every gem type (not just special gems) by
+        unloading this cog. Only reachable while autoUse.gems.enabled is true,
+        since the cog isn't loaded otherwise. Lasts until the bot restarts."""
+        await self.bot.log(
+            f"{reason} - stopping all gem usage until restart.", "#924444"
+        )
+        self.settings.enabled = False
+        # Don't leave hunt stuck off from disableHuntIfNoGems once gems are gone.
+        self.bot.hunt_disabled = False
+        asyncio.create_task(self.bot.unload_cog("cogs.gems"))
+
     @commands.Cog.listener()
     async def on_message(self, message):
         nick = self.bot.get_nick(message)
@@ -360,13 +372,10 @@ class Gems(BaseCog):
 
         elif "you already have an active Special gem" in message.content:
             if self.is_special_gem_failure():
-                await self.bot.log(
-                    "Warn: Special Gem being disabled, seems like the event ended",
-                    "#924444",
-                )
                 self.bot.ongoing_owobot_event = False
                 # Reset rest of the states:
                 self.recent_special_gem_usage = 0
+                await self.stop_all_gems("Seems like the event ended")
 
 
 async def setup(bot):
