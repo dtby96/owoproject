@@ -86,6 +86,9 @@ class Boss(BaseCog):
 
     def consume_boss_ticket(self, revert=False):
         if not revert:
+            if self.boss_tickets <= 0:
+                # Already at 0 locally (estimate was off); don't go negative.
+                return
             self.boss_tickets -= 1
         else:
             self.boss_tickets += 1
@@ -131,13 +134,11 @@ class Boss(BaseCog):
         return False
 
     async def on_component_message(self, message):
-        if self.boss_tickets <= 0 or self.sleeping:
-            if not self.sleeping:
-                self.sleeping = True
-                await self.bot.log(
-                    "Don't have enough boss tickets to join boss battle..", "#143B02"
-                )
-                await self.wait_till_reset_day()
+        # The local ticket count is only an estimate: a click returning 204 means
+        # Discord accepted the interaction, not that OwO let us join (boss dead,
+        # fight full, etc.), so it can hit 0 while a ticket is still left. Only
+        # stop once OwO itself says "You don't have any boss tickets!".
+        if self.sleeping:
             return
 
         # Check potential boss battle spam join.
@@ -216,6 +217,14 @@ class Boss(BaseCog):
                             self.boss_tickets = 0
                             self.joined_boss_ids = []
                             self.bot.db.reset_boss_ticket(empty=True)
+                            if not self.sleeping:
+                                self.sleeping = True
+                                await self.bot.log(
+                                    "Don't have enough boss tickets to join boss battle..",
+                                    "#143B02",
+                                )
+                                asyncio.create_task(self.wait_till_reset_day())
+                            return
 
 
 async def setup(bot):
