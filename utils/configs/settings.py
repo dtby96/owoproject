@@ -186,6 +186,8 @@ class Gems:
         self.disableHuntIfNoGems = d.get("disableHuntIfNoGems", False)
         self.dynamicSpecialGem = d.get("dynamicSpecialGemUsage", False)
         self.useLowest = d.get("order", {}).get("lowestToHighest", False)
+        self.onlyDuringDistorted = d.get("onlyDuringDistorted", False)
+        self.distortedCheckCooldown = d.get("distortedCheckCooldown", [600, 900])
 
 
 class Cooldowns:

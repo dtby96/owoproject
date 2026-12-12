@@ -85,6 +85,23 @@ def len_gems_in_use(msg):
     return sum(1 for gem in to_check if gem in msg)
 
 
+def parse_distorted_seconds(content):
+    """Seconds left from a `gdt` reply such as
+    "Wah, Distorted animals are available for 3h 11m 22s!", otherwise None."""
+    match = re.search(
+        r"distorted animals\s+are available for\s+((?:\d+\s*[dhms]\s*)+)",
+        content.replace("*", ""),
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    unit_seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(
+        int(amount) * unit_seconds[unit.lower()]
+        for amount, unit in re.findall(r"(\d+)\s*([dhms])", match.group(1), re.I)
+    )
+
+
 class Gems(BaseCog):
     def __init__(self, bot):
         super().__init__(bot)
@@ -109,10 +126,107 @@ class Gems(BaseCog):
             "checks": True,
             "id": "inv",
         }
+        # No "checks": the reply when distorted is off doesn't match anything
+        # here, so a monitored command would be resent forever.
+        self.distorted_cmd = {
+            "cmd_name": "dt",
+            "prefix": True,
+            "checks": False,
+            "id": "distorted",
+        }
+        self.distorted_until = 0
+        self.next_distorted_check = 0
+        self.last_owo_message = 0
+        self.distorted_check_task = None
+        # Set on startup when the saved event end time has already passed.
+        # Gems stay off until a new event is detected (ongoing_owobot_event).
+        self.event_over = False
+        self.event_end_task = None
 
     @property
     def settings(self):
         return self.bot.settings_dict.autoUse.gems
+
+    def can_use_gems(self):
+        if not self.settings.onlyDuringDistorted:
+            return not self.event_over or self.bot.ongoing_owobot_event
+        return time.monotonic() < self.distorted_until
+
+    async def check_saved_event_end(self):
+        """The end-of-event timer in cogs/others.py only exists if the
+        announcement was seen this run, so after a restart use the end time
+        saved in the database instead."""
+        try:
+            end_ts = int(await self.bot.db.get_event_timestamp() or 0)
+        except Exception:
+            return
+        if not end_ts:
+            return
+        end_str = time.strftime("%d-%b-%Y %I:%M %p", time.localtime(end_ts))
+        remaining = end_ts - time.time()
+        if remaining <= 0:
+            self.event_over = True
+            if not self.settings.onlyDuringDistorted:
+                await self.bot.log(
+                    f"OwO event ended {end_str} - not using gems until a new event is detected.",
+                    "#924444",
+                )
+            return
+        self.bot.ongoing_owobot_event = True
+        await self.bot.log(f"OwO event still running till {end_str}.", "#aeb596")
+        await asyncio.sleep(remaining)
+        self.bot.ongoing_owobot_event = False
+        await self.stop_all_gems("Event end time reached")
+
+    def is_hunt_or_battle_result(self, message, nick):
+        content = message.content.lower()
+        if nick in message.content and ("caught" in content or "you found:" in content):
+            return True
+        return any(
+            embed.author.name is not None
+            and f"{self.bot.user.display_name} goes into battle!" in embed.author.name
+            for embed in message.embeds
+        )
+
+    async def run_distorted_check(self):
+        """Send `gdt` only if OwO stays quiet after a hunt/battle result. If it
+        keeps talking, the next result tries again."""
+        try:
+            seen_message = self.last_owo_message
+            await asyncio.sleep(self.bot.random.uniform(3, 6))
+            if self.last_owo_message != seen_message:
+                return
+            self.next_distorted_check = time.monotonic() + self.bot.random_float(
+                self.settings.distortedCheckCooldown
+            )
+            await self.bot.put_queue(self.distorted_cmd)
+        finally:
+            self.distorted_check_task = None
+
+    async def handle_distorted(self, message, nick):
+        """Returns True if the message was a `gdt` reply."""
+        now = time.monotonic()
+        self.last_owo_message = now
+
+        seconds = parse_distorted_seconds(message.content)
+        if seconds is not None:
+            if now >= self.distorted_until:
+                await self.bot.log(
+                    f"Distorted animals active for {seconds}s - using gems.",
+                    "#b168e6",
+                )
+            self.distorted_until = now + seconds
+            # Nothing to learn until the current window runs out.
+            self.next_distorted_check = self.distorted_until
+            return True
+
+        if (
+            now >= self.next_distorted_check
+            and self.distorted_check_task is None
+            and self.is_hunt_or_battle_result(message, nick)
+        ):
+            self.distorted_check_task = asyncio.create_task(self.run_distorted_check())
+        return False
 
     def should_use_special_gem(self):
         if not self.settings.gemsToUse["specialGem"]:
@@ -295,20 +409,32 @@ class Gems(BaseCog):
                 asyncio.create_task(self.bot.unload_cog("cogs.gems"))
             except ExtensionNotLoaded:
                 pass
+        else:
+            self.event_end_task = asyncio.create_task(self.check_saved_event_end())
 
     async def cog_unload(self):
+        if self.distorted_check_task:
+            self.distorted_check_task.cancel()
+        if self.event_end_task:
+            self.event_end_task.cancel()
         await self.bot.remove_queue(id="gems")
 
     async def stop_all_gems(self, reason):
         """Event over - stop using every gem type (not just special gems) by
         unloading this cog. Only reachable while autoUse.gems.enabled is true,
         since the cog isn't loaded otherwise. Lasts until the bot restarts."""
+        # Don't leave hunt stuck off from disableHuntIfNoGems once gems are gone.
+        self.bot.hunt_disabled = False
+        if self.settings.onlyDuringDistorted:
+            # Stay loaded, or later distorted windows would never be detected.
+            await self.bot.log(
+                f"{reason} - gems stay limited to distorted windows.", "#924444"
+            )
+            return
         await self.bot.log(
             f"{reason} - stopping all gem usage until restart.", "#924444"
         )
         self.settings.enabled = False
-        # Don't leave hunt stuck off from disableHuntIfNoGems once gems are gone.
-        self.bot.hunt_disabled = False
         asyncio.create_task(self.bot.unload_cog("cogs.gems"))
 
     @commands.Cog.listener()
@@ -319,18 +445,25 @@ class Gems(BaseCog):
             or message.author.id != self.bot.owo_bot_id
         ):
             return
+
+        # Before the nick check: the gdt reply and battle embeds don't contain it.
+        if self.settings.onlyDuringDistorted and await self.handle_distorted(
+            message, nick
+        ):
+            return
+
         if nick not in message.content:
             return
 
         if "caught" in message.content:
-            if self.bot.user_status["no_gems"]:
+            if self.bot.user_status["no_gems"] or not self.can_use_gems():
                 return
             await self.bot.set_stat(False)
             self.inventory_check = True
             await self.bot.put_queue(self.inv_cmd, priority=True)
 
         if "hunt is empowered by" in message.content:
-            if self.bot.user_status["no_gems"]:
+            if self.bot.user_status["no_gems"] or not self.can_use_gems():
                 return
             if self.already_checked:
                 count = len_gems_in_use(message.content)
