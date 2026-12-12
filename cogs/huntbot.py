@@ -154,6 +154,30 @@ class Huntbot(BaseCog):
         if message.author.id != self.bot.owo_bot_id:
             return
         nick = self.bot.get_nick(message)
+
+        # "BEEP BOOP. I AM STILL HUNTING. I WILL BE BACK IN 24H 0M" has no nick,
+        # so only trust it while our own huntbot command awaits a reply -
+        # otherwise the retry handler resends `ah` forever.
+        if (
+            nick not in message.content
+            and "I AM STILL HUNTING" in message.content
+            and "I WILL BE BACK IN" in message.content
+            and await self.bot.search_checks(id="huntbot")
+        ):
+            total_seconds_hb = 0
+            for amount, unit in re.findall(huntbot_time_regex, message.content):
+                if unit == "M":
+                    total_seconds_hb += int(amount) * 60
+                elif unit == "H":
+                    total_seconds_hb += int(amount) * 3600
+                elif unit == "D":
+                    total_seconds_hb += int(amount) * 86400
+            await self.bot.log(
+                f"huntbot still hunting, back in {total_seconds_hb}s", "#afaf87"
+            )
+            await self.send_ah(timeToSleep=total_seconds_hb)
+            return
+
         # We ignore "BEEP BOOP. I AM BACK WITH 1 ANIMALS," as retry handler will take care of that!
         if nick in message.content:
             if "You successfully upgraded" in message.content:
@@ -218,25 +242,32 @@ class Huntbot(BaseCog):
                                 # print(self.upgrade_details)
                         await self.bot.set_stat(True)
 
-                        # Running/handling huntbot
-                        if len(embed.fields) > 8:
-                            field = embed.fields[8]
-                            if "HUNTBOT is currently hunting!" in field.name:
-                                total_seconds_hb = 0
-                                for amount, unit in re.findall(
-                                    huntbot_time_regex, field.value
-                                ):
-                                    if unit == "M":
-                                        total_seconds_hb += int(amount) * 60
-                                    elif unit == "H":
-                                        total_seconds_hb += int(amount) * 3600
-                                    elif unit == "D":
-                                        total_seconds_hb += int(amount) * 86400
-                                await self.bot.log(
-                                    f"huntbot will be back in {total_seconds_hb}s",
-                                    "#afaf87",
-                                )
-                                await self.send_ah(timeToSleep=total_seconds_hb)
+                        # Running/handling huntbot. Find the field by name - its
+                        # position shifts (it's the 8th field, not the 9th).
+                        hunting_field = next(
+                            (
+                                field
+                                for field in embed.fields
+                                if "currently hunting" in field.name.lower()
+                            ),
+                            None,
+                        )
+                        if hunting_field:
+                            total_seconds_hb = 0
+                            for amount, unit in re.findall(
+                                huntbot_time_regex, hunting_field.value
+                            ):
+                                if unit == "M":
+                                    total_seconds_hb += int(amount) * 60
+                                elif unit == "H":
+                                    total_seconds_hb += int(amount) * 3600
+                                elif unit == "D":
+                                    total_seconds_hb += int(amount) * 86400
+                            await self.bot.log(
+                                f"huntbot will be back in {total_seconds_hb}s",
+                                "#afaf87",
+                            )
+                            await self.send_ah(timeToSleep=total_seconds_hb)
 
                         else:
                             # Can proceed with running huntbot, no current hunting ongoing
